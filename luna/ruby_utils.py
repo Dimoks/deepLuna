@@ -7,8 +7,30 @@ class RubyUtils:
     @staticmethod
     def unicode_aware_len(string):
         # Any non-ASCII character takes up 2 spaces instead of one.
+        tag_codes = frozenset("abcghirtxzekop")
+
         length = 0
-        for c in string:
+        i = 0
+        while i < len(string):
+            # Ignore inline formatting tags such as @t.
+            if (string[i] == '@'
+                    and i + 1 < len(string)
+                    and string[i + 1] in tag_codes):
+                code = string[i + 1]
+                i += 2
+
+                # @a, @c and @z are followed by one color digit.
+                if code in 'acz' and i < len(string) and string[i].isdigit():
+                    i += 1
+
+                continue
+
+            if string[i] == '^':
+                i += 1
+                continue
+
+            c = string[i]
+
             # PUA codes are treated as single-width
             if ord(c) >= 0xE000:
                 length += 1
@@ -17,6 +39,8 @@ class RubyUtils:
                 length += 2
             else:
                 length += 1
+
+            i += 1
 
         return length
 
@@ -135,8 +159,7 @@ class RubyUtils:
         in_cc = False  # Are we inside a control code segment
         cc_acc = ""
         glyph_offset = None
-        should_center = False
-        should_align_right = False
+        alignments = []
         for c in text:
             # Handle control mode entry
             if c == '%':
@@ -170,11 +193,9 @@ class RubyUtils:
                     # Forced space
                     processed_line += " "
                 elif cc_acc == 'center':
-                    # Try and center this afterwards
-                    should_center = True
+                    alignments.append(('center', len(processed_line)))
                 elif cc_acc == 'align_right':
-                    # Try and right-align this afterwards
-                    should_align_right = True
+                    alignments.append(('right', len(processed_line)))
                 elif cc_acc == 'no_break':
                     # This line should not be linebroken.
                     # Handled in translation_db, not here.
@@ -246,33 +267,58 @@ class RubyUtils:
         assert not enable_asserts or glyph_offset is None, \
             f"Unclosed tag on line {text}"
 
-        # If this line is supposed to be centered, try and do it now.
-        if should_center:
-            # If the line doesn't fit, complain
-            assert '\n' not in processed_line
-            assert cls.noruby_len(processed_line) <= Constants.CHARS_PER_LINE
+        # Align tagged text up to the next ^ or newline.
+        if alignments:
+            segments = []
+            segment = ""
 
-            # How many chars are we short by?
-            padding_chars = int((
-                Constants.CHARS_PER_LINE - cls.noruby_len(processed_line)
-            ) / 2)
+            for c in processed_line:
+                if c in ('^', '\n'):
+                    segments.append((segment, c))
+                    segment = ""
+                else:
+                    segment += c
 
-            # Pad the front with spaces to center-align
-            processed_line = (' ' * padding_chars) + processed_line
+            segments.append((segment, ""))
 
-        # If this line should be right-justified, try and do it now
-        if should_align_right:
-            # If the line doesn't fit, complain
-            assert '\n' not in processed_line
-            assert cls.noruby_len(processed_line) <= Constants.CHARS_PER_LINE
+            aligned_parts = []
+            alignment_index = 0
+            offset = 0
 
-            # How many chars to add?
-            padding_chars = int(
-                Constants.CHARS_PER_LINE - cls.noruby_len(processed_line)
-            )
+            for segment, separator in segments:
+                segment_end = offset + len(segment)
 
-            # Pad the front with spaces
-            processed_line = (' ' * padding_chars) + processed_line
+                if (alignment_index < len(alignments)
+                    and alignments[alignment_index][1] <= segment_end):
+                    mode, position = alignments[alignment_index]
+                    prefix_len = position - offset
+                    prefix = segment[:prefix_len]
+                    text = segment[prefix_len:]
+
+                    prefix_width = cls.noruby_len(prefix)
+                    text_len = cls.noruby_len(text)
+                    assert prefix_width + text_len <= Constants.CHARS_PER_LINE
+
+                    if mode == 'center':
+                        # Center the tagged text against the full line width.
+                        padding = (
+                            (Constants.CHARS_PER_LINE - text_len) // 2
+                            - prefix_width
+                        )
+                        assert padding >= 0
+                    else:
+                        # Right-align the tagged text to the line's right edge.
+                        padding = (
+                            Constants.CHARS_PER_LINE - prefix_width - text_len
+                        )
+
+                    segment = prefix + (' ' * padding) + text
+                    alignment_index += 1
+
+                aligned_parts.append(segment + separator)
+                offset = segment_end + len(separator)
+
+            processed_line = ''.join(aligned_parts)
 
         return processed_line
 
